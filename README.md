@@ -109,6 +109,13 @@ with zipfile.ZipFile(zip_path, "r") as zip_ref:
 print("Dataset extracted successfully!")
 ````
 
+## Locate the images
+````bash
+for p in extract_path.rglob("*"):
+    if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg"}:
+        print(p)
+````
+
 ````bash
 import os
 
@@ -136,3 +143,188 @@ print("\nFirst 20 images:")
 for img in images[:20]:
     print(img)
 ````
+
+
+````bash
+ROOT_DIR = "/content/ChinaSet_AllFiles/ChinaSet_AllFiles"
+
+for root, dirs, files in os.walk(ROOT_DIR):
+    for f in files:
+        if f.lower().endswith((".txt", ".csv", ".xml")):
+            print(os.path.join(root, f))
+````
+
+## Create the DataFrame
+````bash
+import pandas as pd
+
+data = []
+
+for img in images:
+    if img.stem.endswith("_0"):
+        label = 0  # Normal
+    elif img.stem.endswith("_1"):
+        label = 1  # Tuberculosis
+    else:
+        continue
+
+    data.append({
+        "path": str(img),
+        "label": label
+    })
+
+df = pd.DataFrame(data)
+
+print("DataFrame created:", not df.empty)
+print("Total images:", len(df))
+print(df["label"].value_counts())
+print(df.head())
+````
+
+## Split data
+````bash
+from sklearn.model_selection import train_test_split
+
+SEED = 42
+
+train_df, temp_df = train_test_split(
+    df,
+    test_size=0.30,
+    random_state=SEED,
+    stratify=df["label"]
+)
+
+val_df, test_df = train_test_split(
+    temp_df,
+    test_size=0.50,
+    random_state=SEED,
+    stratify=temp_df["label"]
+)
+
+print("Training images:", len(train_df))
+print("Validation images:", len(val_df))
+print("Testing images:", len(test_df))
+````
+
+## Image preprocessing
+````bash
+import tensorflow as tf
+import numpy as np
+
+IMG_SIZE = 224
+BATCH_SIZE = 16
+AUTOTUNE = tf.data.AUTOTUNE
+
+def load_image(path, label):
+    image = tf.io.read_file(path)
+    image = tf.image.decode_png(image, channels=3)
+    image = tf.image.resize(image, [IMG_SIZE, IMG_SIZE])
+    image = tf.cast(image, tf.float32) / 255.0
+
+    return image, tf.cast(label, tf.float32)
+
+def create_dataset(dataframe, training=False):
+    paths = dataframe["path"].values
+    labels = dataframe["label"].values
+
+    ds = tf.data.Dataset.from_tensor_slices((paths, labels))
+    ds = ds.map(load_image, num_parallel_calls=AUTOTUNE)
+
+    if training:
+        ds = ds.shuffle(len(dataframe), seed=42)
+
+    return ds.batch(BATCH_SIZE).prefetch(AUTOTUNE)
+
+train_ds = create_dataset(train_df, training=True)
+val_ds = create_dataset(val_df)
+test_ds = create_dataset(test_df)
+
+print("Image preprocessing completed!")
+````
+
+
+## Model blocks: channel + spatial attention and context gate
+````bash
+from tensorflow.keras import layers as L
+
+@tf.keras.utils.register_keras_serializable(package="LCACBTL")
+class ChannelSpatialAttention(L.Layer):
+    def __init__(self, reduction=16, **kwargs):
+        super().__init__(**kwargs)
+        self.reduction = reduction
+    def build(self, input_shape):
+        ch = int(input_shape[-1])
+        self.fc1 = L.Dense(max(ch // self.reduction, 8), activation="relu")
+        self.fc2 = L.Dense(ch, activation="sigmoid")
+        self.spatial = L.Conv2D(1, 7, padding="same", activation="sigmoid")
+        super().build(input_shape)
+    def call(self, x):
+        avg = tf.reduce_mean(x, axis=[1,2])
+        mx = tf.reduce_max(x, axis=[1,2])
+        scale = self.fc2(self.fc1(avg)) + self.fc2(self.fc1(mx))
+        scale = tf.nn.sigmoid(scale)[:, None, None, :]
+        x = x * scale
+        avg_map = tf.reduce_mean(x, axis=-1, keepdims=True)
+        max_map = tf.reduce_max(x, axis=-1, keepdims=True)
+        spatial = self.spatial(tf.concat([avg_map, max_map], axis=-1))
+        return x * spatial
+    def get_config(self):
+        return {**super().get_config(), "reduction": self.reduction}
+
+@tf.keras.utils.register_keras_serializable(package="LCACBTL")
+class GateWeight(L.Layer):
+    def __init__(self, index, **kwargs):
+        super().__init__(**kwargs)
+        self.index = index
+    def call(self, x):
+        return x[:, self.index:self.index+1]
+    def get_config(self):
+        return {**super().get_config(), "index": self.index}
+
+@tf.keras.utils.register_keras_serializable(package="LCACBTL")
+class DenseNetPreprocess(L.Layer):
+    def call(self, x):
+        return tf.keras.applications.densenet.preprocess_input(x)
+    def get_config(self):
+        return super().get_config()
+
+def build_model(attention=True, dual_view=True, train_backbone=False):
+    full_in = L.Input((IMG_SIZE, IMG_SIZE, 3), name="full_radiograph")
+    roi_in = L.Input((IMG_SIZE, IMG_SIZE, 3), name="context_roi")
+    base = tf.keras.applications.DenseNet121(
+        include_top=False, weights="imagenet", input_shape=(IMG_SIZE, IMG_SIZE, 3)
+    )
+    base.trainable = train_backbone
+    for layer in base.layers:
+        if isinstance(layer, L.BatchNormalization):
+            layer.trainable = False
+
+    prep = DenseNetPreprocess()
+    def encode(inp, name):
+        z = prep(inp)
+        fmap = base(z, training=False)
+        if attention:
+            fmap = ChannelSpatialAttention(name=f"{name}_attention")(fmap)
+        return L.GlobalAveragePooling2D(name=f"{name}_gap")(fmap)
+
+    f_full = encode(full_in, "full")
+    if dual_view:
+        f_roi = encode(roi_in, "roi")
+        joined = L.Concatenate()([f_full, f_roi])
+        gate = L.Dense(2, activation="softmax", name="context_gate")(joined)
+        g1 = GateWeight(0, name="full_view_gate_weight")(gate)
+        g2 = GateWeight(1, name="roi_view_gate_weight")(gate)
+        fused = L.Add()([L.Multiply()([f_full, g1]), L.Multiply()([f_roi, g2])])
+    else:
+        fused = f_full
+    x = L.Dropout(0.45)(fused)
+    x = L.Dense(256, activation="relu", kernel_regularizer=tf.keras.regularizers.l2(1e-4))(x)
+    x = L.BatchNormalization()(x)
+    x = L.Dropout(0.35)(x)
+    out = L.Dense(1, activation="sigmoid", name="tb_probability")(x)
+    return tf.keras.Model([full_in, roi_in], out)
+
+model = build_model(attention=True, dual_view=True, train_backbone=False)
+model.summary()
+````
+
