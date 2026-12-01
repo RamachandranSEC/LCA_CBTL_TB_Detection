@@ -72,3 +72,67 @@ print(os.getcwd())
 print("\nFiles and folders:")
 print(os.listdir("."))
 ````
+
+````bash
+import os
+
+for root, dirs, files in os.walk("/"):
+    if "chest_xray" in dirs:
+        print(os.path.join(root, "chest_xray"))
+        break
+````
+
+````bash
+import zipfile
+
+zip_path = "/content/ChinaSet_AllFiles.zip"
+
+with zipfile.ZipFile(zip_path, "r") as zip_ref:
+    files = zip_ref.namelist()
+
+    print("Total files:", len(files))
+
+    for file in files[:30]:
+        print(file)
+````
+
+````bash
+import zipfile
+import os
+
+zip_path = "/content/ChinaSet_AllFiles.zip"
+extract_path = "/content/ChinaSet_AllFiles"
+
+with zipfile.ZipFile(zip_path, "r") as zip_ref:
+    zip_ref.extractall(extract_path)
+
+print("Dataset extracted successfully!")
+````
+
+````bash
+import os
+
+for root, dirs, files in os.walk("/content/ChinaSet_AllFiles"):
+    image_files = [f for f in files if f.lower().endswith((".png", ".jpg", ".jpeg"))]
+
+    if image_files:
+        print("Image folder:", root)
+        print("Number of images:", len(image_files))
+````
+
+````bash
+import os
+
+IMG_DIR = "/content/ChinaSet_AllFiles/ChinaSet_AllFiles/CXR_png"
+
+images = [
+    f for f in os.listdir(IMG_DIR)
+    if f.lower().endswith((".png", ".jpg", ".jpeg"))
+]
+
+print("Total images:", len(images))
+print("\nFirst 20 images:")
+
+for img in images[:20]:
+    print(img)
+````
