@@ -232,7 +232,6 @@ print("Training images:", len(train_df))
 print("Validation images:", len(val_df))
 print("Testing images:", len(test_df))
 ````
-
 ## Image preprocessing
 ````bash
 import tensorflow as tf
@@ -268,7 +267,6 @@ test_ds = create_dataset(test_df)
 
 print("Image preprocessing completed!")
 ````
-
 ````bash
 #Display Image
 import matplotlib.pyplot as plt
@@ -281,7 +279,6 @@ plt.title("TB" if labels[0].numpy() == 1 else "Normal")
 plt.axis("off")
 plt.show()
 ````
-
 ## Model blocks: channel + spatial attention and context gate
 ````bash
 from tensorflow.keras import layers as L
@@ -366,7 +363,6 @@ def build_model(attention=True, dual_view=True, train_backbone=False):
 model = build_model(attention=True, dual_view=True, train_backbone=False)
 model.summary()
 ````
-
 ````bash
 from sklearn.model_selection import train_test_split
 
@@ -399,7 +395,6 @@ print(val_df.label.value_counts())
 print("\nTesting distribution:")
 print(test_df.label.value_counts())
 ````
-
 ````bash
 ##Model compile
 model.compile(
@@ -410,7 +405,6 @@ model.compile(
 
 print("LCA-CBTL model compiled successfully!")
 ````
-
 ## class-balanced focal loss
 ````bash
 import tensorflow as tf
@@ -445,7 +439,6 @@ def class_balanced_focal_loss(beta=0.99, gamma=2.0):
 cb_focal_loss = class_balanced_focal_loss()
 print("Class-balanced focal loss created!")
 ````
-
 ````bash
 EPOCHS_HEAD = 30
 
@@ -455,7 +448,6 @@ history_head = model.fit(
     epochs=EPOCHS_HEAD
 )
 ````
-
 #Dataset created
 ````bash
 train_ds = make_ds(train_df, training=True)
@@ -466,7 +458,18 @@ print("Training dataset created!")
 print("Validation dataset created!")
 print("Testing dataset created!")
 ````
-
+## Compile with the proposed loss
+````bash
+model.compile(
+    optimizer=tf.keras.optimizers.Adam(learning_rate=0.001),
+    loss=cb_focal_loss,
+    metrics=[
+        "accuracy",
+        tf.keras.metrics.AUC(name="auc")
+    ]
+)
+print("LCA-CBTL compiled with class-balanced focal loss!")
+````
 # Calculate class weight from training data only
 ````bash
 import tensorflow as tf
@@ -554,7 +557,8 @@ cb_focal_loss = class_balanced_focal_loss()
 print("Class-balanced focal loss created!")
 ````
 
-# Estimate alpha from training split only
+## Estimate alpha from training split only
+````bash
 n0 = int((train_df.label == 0).sum())
 n1 = int((train_df.label == 1).sum())
 alpha_pos = n0 / max(n0+n1, 1)
@@ -597,7 +601,7 @@ callbacks = [
     )
 ]
 compile_model(model, 2e-4)
-
+````
 ## Compiler metrics
 ````bash
 test_results = model.evaluate(test_ds, verbose=1)
@@ -624,6 +628,155 @@ print(cm)
 
 print("\nClassification Report:")
 print(classification_report(y_true, y_pred))
+````
+
+## Train the classification head
+````bash
+EPOCHS_HEAD = 30
+
+history_head = model.fit(
+    train_ds,
+    validation_data=val_ds,
+    epochs=EPOCHS_HEAD
+)
+````
+
+## fine-tune last DenseNet blocks
+````bash
+# Find the shared DenseNet backbone by layer name
+backbone = next(layer for layer in model.layers
+                if isinstance(layer, tf.keras.Model) and "densenet" in layer.name.lower())
+backbone.trainable = True
+for layer in backbone.layers[:-60]:
+    layer.trainable = False
+for layer in backbone.layers:
+    if isinstance(layer, L.BatchNormalization):
+        layer.trainable = False
+
+compile_model(model, 1e-5)
+history_fine = model.fit(
+    train_ds, validation_data=val_ds, epochs=EPOCHS_FINE,
+    callbacks=callbacks, verbose=1
+)
+````
+## Load best checkpoint safely
+````bash
+best_path = "best_lca_cbtl.keras"
+if os.path.exists(best_path):
+    model = tf.keras.models.load_model(best_path, compile=False)
+    compile_model(model, 1e-5)
+    print("Best checkpoint loaded:", best_path)
+else:
+    print("Checkpoint not found; using current in-memory model.")
+  ````
+## Test evaluation
+````bash
+y_true = np.concatenate([y.numpy().reshape(-1) for _, y in test_ds]).astype(int)
+y_prob = model.predict(test_ds, verbose=1).reshape(-1)
+THRESHOLD = 0.5
+y_pred = (y_prob >= THRESHOLD).astype(int)
+
+tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0,1]).ravel()
+specificity = tn / max(tn+fp, 1)
+results = {
+    "accuracy": accuracy_score(y_true, y_pred),
+    "precision": precision_score(y_true, y_pred, zero_division=0),
+    "sensitivity_recall": recall_score(y_true, y_pred, zero_division=0),
+    "specificity": specificity,
+    "f1": f1_score(y_true, y_pred, zero_division=0),
+    "roc_auc": roc_auc_score(y_true, y_prob) if len(np.unique(y_true))==2 else np.nan,
+    "pr_auc": average_precision_score(y_true, y_prob) if len(np.unique(y_true))==2 else np.nan,
+    "tn": tn, "fp": fp, "fn": fn, "tp": tp
+}
+display(pd.DataFrame([results]).T.rename(columns={0:"Test result"}))
+print(classification_report(y_true, y_pred, target_names=["Normal","TB"], zero_division=0))
+````
+## Confusion matrix
+````bash
+fig, ax = plt.subplots(1, 2, figsize=(11,4))
+sns.heatmap(confusion_matrix(y_true, y_pred), annot=True, fmt="d", cmap="Blues",
+            xticklabels=["Normal","TB"], yticklabels=["Normal","TB"], ax=ax[0])
+ax[0].set_title("Confusion matrix"); ax[0].set_xlabel("Predicted"); ax[0].set_ylabel("True")
+if len(np.unique(y_true)) == 2:
+    fpr, tpr, _ = roc_curve(y_true, y_prob)
+    ax[1].plot(fpr, tpr, label=f"AUC={results['roc_auc']:.3f}")
+    ax[1].plot([0,1],[0,1],"--")
+    ax[1].set_xlabel("False positive rate"); ax[1].set_ylabel("True positive rate")
+    ax[1].set_title("ROC curve"); ax[1].legend()
+plt.tight_layout(); plt.show()
+
+if len(np.unique(y_true)) == 2:
+    pr, rc, _ = precision_recall_curve(y_true, y_prob)
+    plt.figure(figsize=(5,4)); plt.plot(rc, pr)
+    plt.xlabel("Recall"); plt.ylabel("Precision"); plt.title("Precision–Recall curve")
+    plt.grid(True); plt.show()
+ ````
+## Threshold optimization
+````bash
+import matplotlib.pyplot as plt
+
+plt.figure(figsize=(9, 5))
+
+plt.plot(
+    results_df["Threshold"],
+    results_df["Accuracy"],
+    label="Accuracy"
+)
+
+plt.plot(
+    results_df["Threshold"],
+    results_df["Precision"],
+    label="Precision"
+)
+
+plt.plot(
+    results_df["Threshold"],
+    results_df["Recall"],
+    label="Recall"
+)
+
+plt.plot(
+    results_df["Threshold"],
+    results_df["F1"],
+    label="F1-score"
+)
+
+plt.axvline(
+    BEST_THRESHOLD,
+    linestyle="--",
+    label=f"Best threshold = {BEST_THRESHOLD:.2f}"
+)
+
+plt.xlabel("Decision Threshold")
+plt.ylabel("Score")
+plt.title("Threshold Optimization")
+plt.legend()
+plt.grid(alpha=0.3)
+plt.show()
+````
+
+## Accuracy and ROC-Accuracy
+````bash
+import matplotlib.pyplot as plt
+
+plt.figure(figsize=(12, 4))
+
+plt.subplot(1, 2, 1)
+plt.plot(history.history["accuracy"], label="Training")
+plt.plot(history.history["val_accuracy"], label="Validation")
+plt.title("Accuracy")
+plt.xlabel("Epoch")
+plt.legend()
+
+plt.subplot(1, 2, 2)
+plt.plot(history.history["auc"], label="Training")
+plt.plot(history.history["val_auc"], label="Validation")
+plt.title("ROC-AUC")
+plt.xlabel("Epoch")
+plt.legend()
+
+plt.tight_layout()
+plt.show()
 ````
 
 ## Report
@@ -661,8 +814,21 @@ auc = roc_auc_score(y_true, y_prob)
 print("Confusion Matrix:\n", cm)
 print("Accuracy:", round(accuracy * 100, 2), "%")
 print("Precision:", round(precision * 100, 2), "%")
+
 print("Sensitivity:", round(sensitivity * 100, 2), "%")
 print("Specificity:", round(specificity * 100, 2), "%")
 print("F1-score:", round(f1 * 100, 2), "%")
 print("AUC:", round(auc, 4))
 ````
+## Save model and test predictions
+````bash
+model.save("lca_cbtl_final.keras")
+pd.DataFrame({"y_true": y_true, "probability_TB": y_prob, "predicted": y_pred}).to_csv(
+    "lca_cbtl_test_predictions.csv", index=False
+)
+with open("lca_cbtl_test_metrics.json","w") as f:
+    json.dump({k: (float(v) if isinstance(v, (np.floating, np.integer)) else v)
+               for k,v in results.items()}, f, indent=2)
+print("Saved model, predictions, and metrics.")
+````
+
