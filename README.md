@@ -400,5 +400,269 @@ print("\nTesting distribution:")
 print(test_df.label.value_counts())
 ````
 
+````bash
+##Model compile
+model.compile(
+    optimizer=tf.keras.optimizers.Adam(learning_rate=0.001),
+    loss="binary_crossentropy",
+    metrics=["accuracy", tf.keras.metrics.AUC(name="auc")]
+)
+
+print("LCA-CBTL model compiled successfully!")
 ````
 
+## class-balanced focal loss
+````bash
+import tensorflow as tf
+
+def class_balanced_focal_loss(beta=0.99, gamma=2.0):
+    counts = tf.constant([326.0, 336.0])
+
+    effective_num = 1.0 - tf.pow(beta, counts)
+
+    weights = (1.0 - beta) / effective_num
+    weights = weights / tf.reduce_sum(weights) * 2.0
+
+    def loss(y_true, y_pred):
+        y_true = tf.cast(tf.reshape(y_true, [-1]), tf.int32)
+        y_pred = tf.reshape(y_pred, [-1])
+        y_pred = tf.clip_by_value(y_pred, 1e-7, 1.0 - 1e-7)
+
+        p_t = tf.where(
+            tf.equal(y_true, 1),
+            y_pred,
+            1.0 - y_pred
+        )
+
+        alpha_t = tf.gather(weights, y_true)
+
+        focal = -alpha_t * tf.pow(1.0 - p_t, gamma) * tf.math.log(p_t)
+
+        return tf.reduce_mean(focal)
+
+    return loss
+
+cb_focal_loss = class_balanced_focal_loss()
+print("Class-balanced focal loss created!")
+````
+
+````bash
+EPOCHS_HEAD = 30
+
+history_head = model.fit(
+    train_ds,
+    validation_data=val_ds,
+    epochs=EPOCHS_HEAD
+)
+````
+
+#Dataset created
+````bash
+train_ds = make_ds(train_df, training=True)
+val_ds = make_ds(val_df)
+test_ds = make_ds(test_df)
+
+print("Training dataset created!")
+print("Validation dataset created!")
+print("Testing dataset created!")
+````
+
+# Calculate class weight from training data only
+````bash
+import tensorflow as tf
+n0 = int((train_df.label == 0).sum())
+n1 = int((train_df.label == 1).sum())
+
+alpha_pos = n0 / max(n0 + n1, 1)
+
+print("Alpha positive:", alpha_pos)
+
+
+@tf.keras.utils.register_keras_serializable(package="LCACBTL")
+class BinaryFocalLoss(tf.keras.losses.Loss):
+
+    def __init__(self, alpha=0.5, gamma=2.0,
+                 name="binary_focal_loss"):
+
+        super().__init__(name=name)
+        self.alpha = alpha
+        self.gamma = gamma
+
+    def call(self, y_true, y_pred):
+
+        y_true = tf.cast(
+            tf.reshape(y_true, [-1, 1]), tf.float32
+        )
+
+        p = tf.clip_by_value(y_pred, 1e-7, 1.0 - 1e-7)
+
+        pt = y_true * p + (1 - y_true) * (1 - p)
+
+        a = y_true * self.alpha + (1 - y_true) * (1 - self.alpha)
+
+        loss = -a * tf.pow(1 - pt, self.gamma) * (
+            y_true * tf.math.log(p) +
+            (1 - y_true) * tf.math.log(1 - p)
+        )
+
+        return tf.reduce_mean(loss)
+
+    def get_config(self):
+
+        config = super().get_config()
+
+        config.update({
+            "alpha": self.alpha,
+            "gamma": self.gamma
+        })
+
+        return config
+````
+
+## Class-balanced focal loss and callbacks
+````bash
+import tensorflow as tf
+
+def class_balanced_focal_loss(beta=0.99, gamma=2.0):
+    counts = tf.constant([326.0, 336.0])
+
+    effective_num = 1.0 - tf.pow(beta, counts)
+
+    weights = (1.0 - beta) / effective_num
+    weights = weights / tf.reduce_sum(weights) * 2.0
+
+    def loss(y_true, y_pred):
+        y_true = tf.cast(tf.reshape(y_true, [-1]), tf.int32)
+        y_pred = tf.reshape(y_pred, [-1])
+        y_pred = tf.clip_by_value(y_pred, 1e-7, 1.0 - 1e-7)
+
+        p_t = tf.where(
+            tf.equal(y_true, 1),
+            y_pred,
+            1.0 - y_pred
+        )
+
+        alpha_t = tf.gather(weights, y_true)
+
+        focal = -alpha_t * tf.pow(1.0 - p_t, gamma) * tf.math.log(p_t)
+
+        return tf.reduce_mean(focal)
+
+    return loss
+
+cb_focal_loss = class_balanced_focal_loss()
+print("Class-balanced focal loss created!")
+````
+
+# Estimate alpha from training split only
+n0 = int((train_df.label == 0).sum())
+n1 = int((train_df.label == 1).sum())
+alpha_pos = n0 / max(n0+n1, 1)
+
+@tf.keras.utils.register_keras_serializable(package="LCACBTL")
+class BinaryFocalLoss(tf.keras.losses.Loss):
+    def __init__(self, alpha=0.5, gamma=2.0, name="binary_focal_loss"):
+        super().__init__(name=name)
+        self.alpha, self.gamma = alpha, gamma
+    def call(self, y_true, y_pred):
+        y_true = tf.cast(tf.reshape(y_true, [-1,1]), tf.float32)
+        p = tf.clip_by_value(y_pred, 1e-7, 1.-1e-7)
+        pt = y_true*p + (1-y_true)*(1-p)
+        a = y_true*self.alpha + (1-y_true)*(1-self.alpha)
+        return tf.reduce_mean(-a * tf.pow(1-pt, self.gamma) *
+                              (y_true*tf.math.log(p)+(1-y_true)*tf.math.log(1-p)))
+    def get_config(self):
+        return {**super().get_config(), "alpha": self.alpha, "gamma": self.gamma}
+
+def compile_model(m, lr):
+    m.compile(
+        optimizer=tf.keras.optimizers.Adam(lr),
+        loss=BinaryFocalLoss(alpha=alpha_pos, gamma=2.0),
+        metrics=["accuracy", tf.keras.metrics.AUC(name="auc"),
+                 tf.keras.metrics.Precision(name="precision"),
+                 tf.keras.metrics.Recall(name="recall")]
+    )
+
+callbacks = [
+    tf.keras.callbacks.ModelCheckpoint(
+        "best_lca_cbtl.keras", monitor="val_auc", mode="max",
+        save_best_only=True, verbose=1
+    ),
+    tf.keras.callbacks.EarlyStopping(
+        monitor="val_auc", mode="max", patience=4,
+        restore_best_weights=True, verbose=1
+    ),
+    tf.keras.callbacks.ReduceLROnPlateau(
+        monitor="val_loss", factor=0.3, patience=2, min_lr=1e-7, verbose=1
+    )
+]
+compile_model(model, 2e-4)
+
+## Compiler metrics
+````bash
+test_results = model.evaluate(test_ds, verbose=1)
+
+for name, value in zip(model.metrics_names, test_results):
+    print(f"{name}: {value:.4f}")
+````
+
+````bash
+import numpy as np
+from sklearn.metrics import confusion_matrix, classification_report
+
+y_true = np.concatenate([
+    labels.numpy() for _, labels in test_ds
+])
+
+y_prob = model.predict(test_ds).ravel()
+y_pred = (y_prob >= 0.5).astype(int)
+
+cm = confusion_matrix(y_true, y_pred)
+
+print("Confusion Matrix:")
+print(cm)
+
+print("\nClassification Report:")
+print(classification_report(y_true, y_pred))
+````
+
+## Report
+````bash
+import numpy as np
+from sklearn.metrics import (
+    confusion_matrix,
+    classification_report,
+    accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score,
+    roc_auc_score
+)
+
+y_true = np.concatenate([
+    labels.numpy().reshape(-1)
+    for images, labels in test_ds
+])
+
+y_prob = model.predict(test_ds).ravel()
+y_pred = (y_prob >= 0.5).astype(int)
+
+cm = confusion_matrix(y_true, y_pred)
+
+tn, fp, fn, tp = cm.ravel()
+
+accuracy = accuracy_score(y_true, y_pred)
+precision = precision_score(y_true, y_pred)
+sensitivity = recall_score(y_true, y_pred)
+specificity = tn / (tn + fp)
+f1 = f1_score(y_true, y_pred)
+auc = roc_auc_score(y_true, y_prob)
+
+print("Confusion Matrix:\n", cm)
+print("Accuracy:", round(accuracy * 100, 2), "%")
+print("Precision:", round(precision * 100, 2), "%")
+print("Sensitivity:", round(sensitivity * 100, 2), "%")
+print("Specificity:", round(specificity * 100, 2), "%")
+print("F1-score:", round(f1 * 100, 2), "%")
+print("AUC:", round(auc, 4))
+````
