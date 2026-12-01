@@ -126,6 +126,34 @@ for root, dirs, files in os.walk("/content/ChinaSet_AllFiles"):
         print("Image folder:", root)
         print("Number of images:", len(image_files))
 ````
+````bash
+# Class distribution
+import os
+import pandas as pd
+
+IMG_DIR = "/content/ChinaSet_AllFiles/ChinaSet_AllFiles/CXR_png"
+
+image_paths = []
+labels = []
+
+for filename in os.listdir(IMG_DIR):
+
+    if filename.lower().endswith(".png"):
+
+        label = int(filename.split("_")[-1].split(".")[0])
+
+        image_paths.append(os.path.join(IMG_DIR, filename))
+        labels.append(label)
+
+df = pd.DataFrame({
+    "path": image_paths,
+    "label": labels
+})
+
+print("Total images:", len(df))
+print("\nClass distribution:")
+print(df["label"].value_counts().sort_index())
+````
 
 ````bash
 import os
@@ -143,7 +171,6 @@ print("\nFirst 20 images:")
 for img in images[:20]:
     print(img)
 ````
-
 
 ````bash
 ROOT_DIR = "/content/ChinaSet_AllFiles/ChinaSet_AllFiles"
@@ -242,6 +269,18 @@ test_ds = create_dataset(test_df)
 print("Image preprocessing completed!")
 ````
 
+````bash
+#Display Image
+import matplotlib.pyplot as plt
+
+images, labels = next(iter(train_ds))
+
+plt.figure(figsize=(5, 5))
+plt.imshow(images[0].numpy())
+plt.title("TB" if labels[0].numpy() == 1 else "Normal")
+plt.axis("off")
+plt.show()
+````
 
 ## Model blocks: channel + spatial attention and context gate
 ````bash
@@ -326,5 +365,40 @@ def build_model(attention=True, dual_view=True, train_backbone=False):
 
 model = build_model(attention=True, dual_view=True, train_backbone=False)
 model.summary()
+````
+
+````bash
+from sklearn.model_selection import train_test_split
+
+SEED = 42
+
+train_df, temp_df = train_test_split(
+    df,
+    test_size=0.30,
+    random_state=SEED,
+    stratify=df["label"]
+)
+
+val_df, test_df = train_test_split(
+    temp_df,
+    test_size=0.50,
+    random_state=SEED,
+    stratify=temp_df["label"]
+)
+
+print("Training:", len(train_df))
+print("Validation:", len(val_df))
+print("Testing:", len(test_df))
+
+print("\nTraining distribution:")
+print(train_df.label.value_counts())
+
+print("\nValidation distribution:")
+print(val_df.label.value_counts())
+
+print("\nTesting distribution:")
+print(test_df.label.value_counts())
+````
+
 ````
 
